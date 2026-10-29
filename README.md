@@ -402,6 +402,32 @@ sudo ./deploy-node.sh uninstall           # 停服并禁用（保留配置与数
 sudo ./deploy-node.sh uninstall --purge    # 连配置与数据一起删掉
 ```
 
+### 故障切换演练（`failover`）
+
+部署完跑一次，验证「主库挂了业务能自动切」真的成立。脚本会自动做完整套校验：
+写探针键并等它复制到位 → 触发切换 → 确认新主可写且数据没丢 → 等旧主降级、从库改指向新主 →
+打印新旧主库与 `config-epoch`。
+
+```bash
+# 方式一：主动切换（不停进程，任何一台机器都能执行）
+sudo ./deploy-node.sh failover --password 'YourPass' --sentinel-port 26379 --method active
+
+# 方式二：真停主库（最接近真实故障，必须在**主库本机**执行）
+sudo ./deploy-node.sh failover --password 'YourPass' --sentinel-port 26379 --method kill
+#   加 --keep-down 则切换后不把原主库拉回来
+```
+
+其它参数：`--sentinel-host`（默认 127.0.0.1）、`--master-name`（默认 mymaster）、
+`--timeout <秒>`（默认 120）。
+
+演练时脚本会主动拦住两种「结论不可信」的情况：主库本来就已经是 `s_down`/`odown`，
+以及**哨兵还在处理上一次切换**（`flags` 含 `failover_in_progress`）——后者是连续两次演练
+最容易踩的坑，建议两次演练间隔 1~2 分钟（`failover-timeout=60s`，哨兵需要时间收敛）。
+如果等待超时，脚本会把**每台哨兵各自看到的主库地址**打印出来，一眼看出是谁卡住了。
+
+> 客户端要用哨兵发现主库。演练后主库 IP 会变，写死 IP 的客户端会连不上——这本身也是一次
+> 「客户端配置是否正确」的检验。
+
 > **单机测试环境必须先声明**。一台机器上跑多个实例时，内存要按实例数分摊、端口也要避开
 > 6379/26379，所以必须显式加 `--single-host`（或用 `single` 子命令），否则脚本按「一机一实例」
 > 的生产假设调优：
