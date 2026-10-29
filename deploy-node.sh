@@ -297,13 +297,25 @@ check_port_available() {
 # =============================================================
 # 二进制安装
 # =============================================================
-install_binaries() {
-  if [ -x "${BIN_DIR}/redis-server" ] && [ -x "${BIN_DIR}/redis-cli" ]; then
-    log "已存在 ${BIN_DIR}/redis-server，跳过二进制安装"
-    return 0
-  fi
+# 取 redis-server 的「版本 + 构建号」签名，例如 8.10.3/f06863363eedd227。
+# 同版本不同时间构建出来的 build 号不同，只比版本号会误判成「一致」，所以带上 build。
+bin_version() {
+  [ -x "$1/redis-server" ] || return 0
+  "$1/redis-server" --version 2>/dev/null \
+    | sed -n 's/.*v=\([0-9][0-9.]*\).*build=\([0-9a-fA-F]*\).*/\1\/\2/p' | head -n 1
+}
 
-  local src=""
+# 只取版本号部分（提示信息里用）
+bin_ver_short() {
+  printf '%s' "${1%%/*}"
+}
+
+install_binaries() {
+  local installed_sig="" pkg_sig="" src=""
+
+  [ -x "${BIN_DIR}/redis-server" ] && installed_sig="$(bin_version "$BIN_DIR")"
+
+  # 找包内二进制：显式给了 --pkg 就以包为准；否则用脚本同目录（在解压出来的产物目录里执行）
   if [ -n "$PKG" ]; then
     if [ -d "$PKG" ]; then
       src="$PKG"
@@ -317,18 +329,47 @@ install_binaries() {
       [ -n "$src" ] || die "产物包内找不到 redis-server"
     fi
   elif [ -x "${SCRIPT_DIR}/redis-server" ]; then
-    src="$SCRIPT_DIR"          # 直接在解压出来的产物目录里执行本脚本
-  else
-    die "未安装二进制，且未指定 --pkg（可指向产物 tar.gz 或解压目录）"
+    src="$SCRIPT_DIR"
   fi
 
-  mkdir -p "$BIN_DIR"
-  cp -a "${src}"/redis-* "$BIN_DIR"/ || die "复制二进制失败（源目录：${src}）"
-  chmod 0755 "${BIN_DIR}"/redis-server "${BIN_DIR}"/redis-cli
-  log "已安装二进制到 ${BIN_DIR}：$("${BIN_DIR}/redis-server" --version 2>&1 | head -n 1)"
+  if [ -n "$src" ]; then
+    pkg_sig="$(bin_version "$src")"
+    if [ -n "$installed_sig" ] && [ "$installed_sig" = "$pkg_sig" ]; then
+      log "本机已有 redis-server，与本次要装的完全一致（${installed_sig}），跳过复制"
+    else
+      if [ -z "$installed_sig" ]; then
+        log "安装二进制到 ${BIN_DIR}（${pkg_sig:-版本未知}）"
+      elif [ "$(bin_ver_short "$installed_sig")" = "$(bin_ver_short "$pkg_sig")" ]; then
+        log "本机同版本但构建号不同，覆盖安装：${installed_sig} -> ${pkg_sig}"
+      else
+        log "替换 ${BIN_DIR}/redis-server：${installed_sig} -> ${pkg_sig:-未知}"
+      fi
+      if [ "$DRY_RUN" = "yes" ]; then
+        echo "  cp -a ${src}/redis-* ${BIN_DIR}/   # (dry-run，未执行)"
+      else
+        mkdir -p "$BIN_DIR"
+        cp -a "${src}"/redis-* "$BIN_DIR"/ || die "复制二进制失败（源目录：${src}）"
+        chmod 0755 "${BIN_DIR}"/redis-server "${BIN_DIR}"/redis-cli
+        log "已安装二进制到 ${BIN_DIR}：$("${BIN_DIR}/redis-server" --version 2>&1 | head -n 1)"
+      fi
+    fi
+    return 0
+  fi
+
+  # 没有包可用：只能用机器上已有的，但必须把版本说清楚
+  if [ -n "$installed_sig" ]; then
+    log "未指定 --pkg：使用机器上已有的 ${BIN_DIR}/redis-server（${installed_sig}）；如需指定版本请加 --pkg <产物包>"
+    return 0
+  fi
+
+  die "未安装二进制，且未指定 --pkg（可指向产物 tar.gz 或解压目录）"
 }
 
 ensure_user_dirs() {
+  if [ "$DRY_RUN" = "yes" ]; then
+    echo "  useradd -r redis（如不存在）；mkdir -p ${REDIS_CONF_DIR} ${LOG_DIR} ${DATA_DIR}   # (dry-run，未执行)"
+    return 0
+  fi
   if ! id "$RUN_USER" >/dev/null 2>&1; then
     log "创建运行用户 ${RUN_USER}"
     useradd -r -s /sbin/nologin "$RUN_USER" 2>/dev/null || \
@@ -342,6 +383,46 @@ ensure_user_dirs() {
   # "Sentinel was not able to save the new configuration on disk!!! Permission denied"
   chown "${RUN_USER}:${RUN_USER}" "$REDIS_CONF_DIR" 2>/dev/null || true
   chmod 0750 "$REDIS_CONF_DIR" 2>/dev/null || true
+}
+
+# =============================================================
+# 主库可达性预检（replica / sentinel 专用）
+# =============================================================
+preflight_master_reachable() {
+  [ "$ROLE" = "master" ] && return 0
+  if [ "$DRY_RUN" = "yes" ]; then
+    log "[dry-run] 跳过主库可达性检查"
+    return 0
+  fi
+
+  local out mode
+  if [ -n "$PASSWORD" ]; then
+    out="$("${BIN_DIR}/redis-cli" -h "$MASTER_HOST" -p "$MASTER_PORT" -a "$PASSWORD" --no-auth-warning ping 2>&1 || true)"
+  else
+    out="$("${BIN_DIR}/redis-cli" -h "$MASTER_HOST" -p "$MASTER_PORT" ping 2>&1 || true)"
+  fi
+
+  case "$out" in
+    PONG) ;;
+    *NOAUTH*)    die "主库 ${MASTER_HOST}:${MASTER_PORT} 需要认证：--password 必须与主库一致" ;;
+    *WRONGPASS*|*"invalid username-password"*)
+                 die "主库 ${MASTER_HOST}:${MASTER_PORT} 密码不对：--password 必须与主库一致" ;;
+    *)           die "无法连接主库 ${MASTER_HOST}:${MASTER_PORT}（${out:-连接超时}）。
+        请依次确认：① 主库已启动；② --master-port 填的是主库的**数据端口**；
+        ③ 防火墙 / 安全组已放通该端口" ;;
+  esac
+  log "主库可达：${MASTER_HOST}:${MASTER_PORT} 返回 PONG"
+
+  # 最常见的误填：把哨兵的 26379 当成主库数据端口
+  if [ -n "$PASSWORD" ]; then
+    mode="$("${BIN_DIR}/redis-cli" -h "$MASTER_HOST" -p "$MASTER_PORT" -a "$PASSWORD" --no-auth-warning info server 2>/dev/null | tr -d '\r' | awk -F: '$1=="redis_mode"{print $2}' || true)"
+  else
+    mode="$("${BIN_DIR}/redis-cli" -h "$MASTER_HOST" -p "$MASTER_PORT" info server 2>/dev/null | tr -d '\r' | awk -F: '$1=="redis_mode"{print $2}' || true)"
+  fi
+  if [ "$mode" = "sentinel" ]; then
+    die "${MASTER_HOST}:${MASTER_PORT} 是一台**哨兵**（redis_mode:sentinel），不是主库。
+        --master-port 要填主库的 Redis 数据端口。26379 是哨兵的默认端口，很容易填错。"
+  fi
 }
 
 # =============================================================
@@ -769,6 +850,7 @@ case "$ROLE" in
 
     install_binaries
     ensure_user_dirs
+    preflight_master_reachable
 
     if [ "$ROLE" = "sentinel" ]; then
       gen_sentinel_conf | write_file "$SENTINEL_CONF_FILE" 0640
