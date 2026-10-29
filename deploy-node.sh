@@ -708,7 +708,26 @@ verify() {
 # =============================================================
 # 下一步提示
 # =============================================================
+# 打印可直接复制的 redis-cli 命令：用绝对路径（root 的 PATH 里不一定有 /usr/local/bin），
+# 并且带上认证参数（Redis 与哨兵都设了密码，不认证会 NOAUTH）。
+rcli_hint() {
+  # rcli_hint <port>
+  local base="${BIN_DIR}/redis-cli -h 127.0.0.1 -p $1"
+  if [ -n "$PASSWORD" ]; then
+    printf "%s -a '%s' --no-auth-warning" "$base" "$PASSWORD"
+  else
+    printf '%s' "$base"
+  fi
+}
+
 next_steps() {
+  local data_port sentinel_port
+  if [ "$ROLE" = "sentinel" ]; then
+    data_port="$MASTER_PORT"; sentinel_port="$PORT"
+  else
+    data_port="$PORT"; sentinel_port="26379"
+  fi
+
   echo
   log "下一步（可直接复制到其它机器执行）："
   case "$ROLE" in
@@ -725,12 +744,15 @@ next_steps() {
       ;;
     sentinel)
       echo "  # 在任一哨兵上核对拓扑"
-      echo "  redis-cli -p ${PORT} sentinel master ${MASTER_NAME}"
-      echo "  redis-cli -p ${PORT} sentinel sentinels ${MASTER_NAME}"
+      echo "  $(rcli_hint "$PORT") sentinel master ${MASTER_NAME}"
+      echo "  $(rcli_hint "$PORT") sentinel sentinels ${MASTER_NAME}"
+      echo "  $(rcli_hint "$PORT") sentinel get-master-addr-by-name ${MASTER_NAME}"
       ;;
   esac
   echo
-  echo "  客户端请走哨兵发现主库，不要写死 IP；端口放通：数据节点 6379（或本实例端口）、哨兵 26379。"
+  echo "  客户端请走哨兵发现主库，不要写死 IP；"
+  echo "  端口放通：数据节点 ${data_port}（各数据机之间）、哨兵 ${sentinel_port}（哨兵之间 + 客户端）。"
+  echo "  注意：Redis 与哨兵都设了密码，用 redis-cli 查询要带 -a '<密码>'；本机 redis-cli 在 ${BIN_DIR}/redis-cli。"
 }
 
 # =============================================================
