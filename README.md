@@ -423,6 +423,12 @@ sudo ./deploy-node.sh sentinel --master-host <A的IP> --password 'YourPass' --qu
 默认 `noeviction`，纯缓存可给 `allkeys-lru`）、`--master-name`、`--no-start`、`--dry-run`（只打印
 将要写入的配置，不落盘）、`--force`（覆盖已有配置，会先备份）。
 
+关于二进制：脚本会用**包里的**还是机器上已有的？给了 `--pkg` 就以**包为准**——脚本把「版本 + 构建号」
+一起比对（同版本不同时间构建出来的 `build=` 不同），一致才跳过，不同则覆盖安装并打印
+`替换 8.10.3/9ef446f7699b27e5 -> 7.2.17/72db2533c8c6723a` 这样的明细；没给 `--pkg` 时会打印
+一行「使用机器上已有的 redis-server（版本/构建号）」，不会有黑盒跳过。部署前还会先连一下主库，
+把「连不上 / 密码不对 / 连到的其实是一台哨兵」这三种常见填错直接指出来。
+
 日常运维也用同一个脚本：
 
 ```bash
@@ -430,6 +436,32 @@ sudo ./deploy-node.sh status              # 列出本机实例、端口、角色
 sudo ./deploy-node.sh uninstall           # 停服并禁用（保留配置与数据）
 sudo ./deploy-node.sh uninstall --purge    # 连配置与数据一起删掉
 ```
+
+### 故障切换演练（`failover`）
+
+部署完跑一次，验证「主库挂了业务能自动切」真的成立。脚本会自动做完整套校验：
+写探针键并等它复制到位 → 触发切换 → 确认新主可写且数据没丢 → 等旧主降级、从库改指向新主 →
+打印新旧主库与 `config-epoch`。
+
+```bash
+# 方式一：主动切换（不停进程，任何一台机器都能执行）
+sudo ./deploy-node.sh failover --password 'YourPass' --sentinel-port 26379 --method active
+
+# 方式二：真停主库（最接近真实故障，必须在**主库本机**执行）
+sudo ./deploy-node.sh failover --password 'YourPass' --sentinel-port 26379 --method kill
+#   加 --keep-down 则切换后不把原主库拉回来
+```
+
+其它参数：`--sentinel-host`（默认 127.0.0.1）、`--master-name`（默认 mymaster）、
+`--timeout <秒>`（默认 120）。
+
+演练时脚本会主动拦住两种「结论不可信」的情况：主库本来就已经是 `s_down`/`odown`，
+以及**哨兵还在处理上一次切换**（`flags` 含 `failover_in_progress`）——后者是连续两次演练
+最容易踩的坑，建议两次演练间隔 1~2 分钟（`failover-timeout=60s`，哨兵需要时间收敛）。
+如果等待超时，脚本会把**每台哨兵各自看到的主库地址**打印出来，一眼看出是谁卡住了。
+
+> 客户端要用哨兵发现主库。演练后主库 IP 会变，写死 IP 的客户端会连不上——这本身也是一次
+> 「客户端配置是否正确」的检验。
 
 > **单机测试环境必须先声明**。一台机器上跑多个实例时，内存要按实例数分摊、端口也要避开
 > 6379/26379，所以必须显式加 `--single-host`（或用 `single` 子命令），否则脚本按「一机一实例」

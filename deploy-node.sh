@@ -27,6 +27,7 @@
 #   replica           部署从库（需 --master-host）
 #   sentinel          部署哨兵（需 --master-host）
 #   single            单机测试环境：声明后一条命令拉起 1 主 2 从 3 哨兵
+#   failover          故障切换演练（主动切换 / 真停主库，自动校验数据与收敛）
 #   status            查看本机已部署实例与角色
 #   uninstall         停止并禁用本机实例（--purge 连同配置/数据删除）
 #
@@ -47,6 +48,17 @@
 #   --no-start            只写配置和单元，不启动
 #   --force               覆盖已存在的配置/单元（配置会先备份）
 #   --purge               配合 uninstall：删除配置、数据、systemd 单元
+#
+# failover 子命令专用：
+#   --sentinel-host <ip>  要查询的哨兵地址（默认 127.0.0.1）
+#   --sentinel-port <n>   哨兵端口（默认 26379）
+#   --method <active|kill>
+#                         active（默认）＝ 让哨兵主动切换（SENTINEL FAILOVER），
+#                         不停进程、任何一台机器都能执行；
+#                         kill ＝ 真的停掉主库（systemd stop）再拉回来，
+#                         必须在**主库本机**执行，最接近真实故障。
+#   --keep-down           kill 方式下：切换完成后不把原主库拉回来
+#   --timeout <秒>        等待切换完成的上限（默认 120）
 #
 # 自动优化依据：内存（maxmemory）、CPU 核数（io-threads）、AOF/RDB 策略、
 # 内核 THP、vm.overcommit_memory、文件句柄上限。运行时会把你机器上探测到的
@@ -82,6 +94,13 @@ NO_START="no"
 FORCE="no"
 PURGE="no"
 
+# failover 子命令
+SENTINEL_HOST="127.0.0.1"
+SENTINEL_PORT="26379"
+FAILOVER_METHOD="active"
+KEEP_DOWN="no"
+TMO=120
+
 # 单机测试布局下的实例总数（用于分摊内存）
 SINGLE_HOST_INSTANCES=6
 
@@ -103,12 +122,19 @@ while [ $# -gt 0 ]; do
     --no-start)     NO_START="yes"; shift ;;
     --force)        FORCE="yes"; shift ;;
     --purge)        PURGE="yes"; shift ;;
-    -h|--help)      sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --sentinel-host) SENTINEL_HOST="$2"; shift 2 ;;
+    --sentinel-port) SENTINEL_PORT="$2"; shift 2 ;;
+    --method)        FAILOVER_METHOD="$2"; shift 2 ;;
+    --keep-down)     KEEP_DOWN="yes"; shift ;;
+    --timeout)       TMO="$2"; shift 2 ;;
+    -h|--help)      sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "[ERROR] 未知参数: $1" >&2; exit 1 ;;
   esac
 done
 
 log()  { printf '>>> %s\n' "$*"; }
+ok()   { printf '  \033[32m✔\033[0m %s\n' "$*"; }
+bad()  { printf '  \033[31m✘\033[0m %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
 die()  { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 
@@ -244,7 +270,7 @@ preflight() {
       [ -n "$MASTER_HOST" ] || die "sentinel 需要 --master-host <主库IP>"
       [ -n "$PASSWORD" ] || die "sentinel 需要 --password：哨兵自身也要设密码，否则 protected-mode 会拒掉其它哨兵的连接，三台哨兵互不可见、永远凑不齐 quorum"
       ;;
-    *) die "未知角色: ${ROLE}（可用：master / replica / sentinel / single / status / uninstall）" ;;
+    *) die "未知角色: ${ROLE}（可用：master / replica / sentinel / single / failover / status / uninstall）" ;;
   esac
 
   # 单机测试模式：数据实例不允许占用 6379（会和机器上已有的 Redis 撞车）；
@@ -297,13 +323,25 @@ check_port_available() {
 # =============================================================
 # 二进制安装
 # =============================================================
-install_binaries() {
-  if [ -x "${BIN_DIR}/redis-server" ] && [ -x "${BIN_DIR}/redis-cli" ]; then
-    log "已存在 ${BIN_DIR}/redis-server，跳过二进制安装"
-    return 0
-  fi
+# 取 redis-server 的「版本 + 构建号」签名，例如 8.10.3/f06863363eedd227。
+# 同版本不同时间构建出来的 build 号不同，只比版本号会误判成「一致」，所以带上 build。
+bin_version() {
+  [ -x "$1/redis-server" ] || return 0
+  "$1/redis-server" --version 2>/dev/null \
+    | sed -n 's/.*v=\([0-9][0-9.]*\).*build=\([0-9a-fA-F]*\).*/\1\/\2/p' | head -n 1
+}
 
-  local src=""
+# 只取版本号部分（提示信息里用）
+bin_ver_short() {
+  printf '%s' "${1%%/*}"
+}
+
+install_binaries() {
+  local installed_sig="" pkg_sig="" src=""
+
+  [ -x "${BIN_DIR}/redis-server" ] && installed_sig="$(bin_version "$BIN_DIR")"
+
+  # 找包内二进制：显式给了 --pkg 就以包为准；否则用脚本同目录（在解压出来的产物目录里执行）
   if [ -n "$PKG" ]; then
     if [ -d "$PKG" ]; then
       src="$PKG"
@@ -317,18 +355,47 @@ install_binaries() {
       [ -n "$src" ] || die "产物包内找不到 redis-server"
     fi
   elif [ -x "${SCRIPT_DIR}/redis-server" ]; then
-    src="$SCRIPT_DIR"          # 直接在解压出来的产物目录里执行本脚本
-  else
-    die "未安装二进制，且未指定 --pkg（可指向产物 tar.gz 或解压目录）"
+    src="$SCRIPT_DIR"
   fi
 
-  mkdir -p "$BIN_DIR"
-  cp -a "${src}"/redis-* "$BIN_DIR"/ || die "复制二进制失败（源目录：${src}）"
-  chmod 0755 "${BIN_DIR}"/redis-server "${BIN_DIR}"/redis-cli
-  log "已安装二进制到 ${BIN_DIR}：$("${BIN_DIR}/redis-server" --version 2>&1 | head -n 1)"
+  if [ -n "$src" ]; then
+    pkg_sig="$(bin_version "$src")"
+    if [ -n "$installed_sig" ] && [ "$installed_sig" = "$pkg_sig" ]; then
+      log "本机已有 redis-server，与本次要装的完全一致（${installed_sig}），跳过复制"
+    else
+      if [ -z "$installed_sig" ]; then
+        log "安装二进制到 ${BIN_DIR}（${pkg_sig:-版本未知}）"
+      elif [ "$(bin_ver_short "$installed_sig")" = "$(bin_ver_short "$pkg_sig")" ]; then
+        log "本机同版本但构建号不同，覆盖安装：${installed_sig} -> ${pkg_sig}"
+      else
+        log "替换 ${BIN_DIR}/redis-server：${installed_sig} -> ${pkg_sig:-未知}"
+      fi
+      if [ "$DRY_RUN" = "yes" ]; then
+        echo "  cp -a ${src}/redis-* ${BIN_DIR}/   # (dry-run，未执行)"
+      else
+        mkdir -p "$BIN_DIR"
+        cp -a "${src}"/redis-* "$BIN_DIR"/ || die "复制二进制失败（源目录：${src}）"
+        chmod 0755 "${BIN_DIR}"/redis-server "${BIN_DIR}"/redis-cli
+        log "已安装二进制到 ${BIN_DIR}：$("${BIN_DIR}/redis-server" --version 2>&1 | head -n 1)"
+      fi
+    fi
+    return 0
+  fi
+
+  # 没有包可用：只能用机器上已有的，但必须把版本说清楚
+  if [ -n "$installed_sig" ]; then
+    log "未指定 --pkg：使用机器上已有的 ${BIN_DIR}/redis-server（${installed_sig}）；如需指定版本请加 --pkg <产物包>"
+    return 0
+  fi
+
+  die "未安装二进制，且未指定 --pkg（可指向产物 tar.gz 或解压目录）"
 }
 
 ensure_user_dirs() {
+  if [ "$DRY_RUN" = "yes" ]; then
+    echo "  useradd -r redis（如不存在）；mkdir -p ${REDIS_CONF_DIR} ${LOG_DIR} ${DATA_DIR}   # (dry-run，未执行)"
+    return 0
+  fi
   if ! id "$RUN_USER" >/dev/null 2>&1; then
     log "创建运行用户 ${RUN_USER}"
     useradd -r -s /sbin/nologin "$RUN_USER" 2>/dev/null || \
@@ -342,6 +409,46 @@ ensure_user_dirs() {
   # "Sentinel was not able to save the new configuration on disk!!! Permission denied"
   chown "${RUN_USER}:${RUN_USER}" "$REDIS_CONF_DIR" 2>/dev/null || true
   chmod 0750 "$REDIS_CONF_DIR" 2>/dev/null || true
+}
+
+# =============================================================
+# 主库可达性预检（replica / sentinel 专用）
+# =============================================================
+preflight_master_reachable() {
+  [ "$ROLE" = "master" ] && return 0
+  if [ "$DRY_RUN" = "yes" ]; then
+    log "[dry-run] 跳过主库可达性检查"
+    return 0
+  fi
+
+  local out mode
+  if [ -n "$PASSWORD" ]; then
+    out="$("${BIN_DIR}/redis-cli" -h "$MASTER_HOST" -p "$MASTER_PORT" -a "$PASSWORD" --no-auth-warning ping 2>&1 || true)"
+  else
+    out="$("${BIN_DIR}/redis-cli" -h "$MASTER_HOST" -p "$MASTER_PORT" ping 2>&1 || true)"
+  fi
+
+  case "$out" in
+    PONG) ;;
+    *NOAUTH*)    die "主库 ${MASTER_HOST}:${MASTER_PORT} 需要认证：--password 必须与主库一致" ;;
+    *WRONGPASS*|*"invalid username-password"*)
+                 die "主库 ${MASTER_HOST}:${MASTER_PORT} 密码不对：--password 必须与主库一致" ;;
+    *)           die "无法连接主库 ${MASTER_HOST}:${MASTER_PORT}（${out:-连接超时}）。
+        请依次确认：① 主库已启动；② --master-port 填的是主库的**数据端口**；
+        ③ 防火墙 / 安全组已放通该端口" ;;
+  esac
+  log "主库可达：${MASTER_HOST}:${MASTER_PORT} 返回 PONG"
+
+  # 最常见的误填：把哨兵的 26379 当成主库数据端口
+  if [ -n "$PASSWORD" ]; then
+    mode="$("${BIN_DIR}/redis-cli" -h "$MASTER_HOST" -p "$MASTER_PORT" -a "$PASSWORD" --no-auth-warning info server 2>/dev/null | tr -d '\r' | awk -F: '$1=="redis_mode"{print $2}' || true)"
+  else
+    mode="$("${BIN_DIR}/redis-cli" -h "$MASTER_HOST" -p "$MASTER_PORT" info server 2>/dev/null | tr -d '\r' | awk -F: '$1=="redis_mode"{print $2}' || true)"
+  fi
+  if [ "$mode" = "sentinel" ]; then
+    die "${MASTER_HOST}:${MASTER_PORT} 是一台**哨兵**（redis_mode:sentinel），不是主库。
+        --master-port 要填主库的 Redis 数据端口。26379 是哨兵的默认端口，很容易填错。"
+  fi
 }
 
 # =============================================================
@@ -627,7 +734,26 @@ verify() {
 # =============================================================
 # 下一步提示
 # =============================================================
+# 打印可直接复制的 redis-cli 命令：用绝对路径（root 的 PATH 里不一定有 /usr/local/bin），
+# 并且带上认证参数（Redis 与哨兵都设了密码，不认证会 NOAUTH）。
+rcli_hint() {
+  # rcli_hint <port>
+  local base="${BIN_DIR}/redis-cli -h 127.0.0.1 -p $1"
+  if [ -n "$PASSWORD" ]; then
+    printf "%s -a '%s' --no-auth-warning" "$base" "$PASSWORD"
+  else
+    printf '%s' "$base"
+  fi
+}
+
 next_steps() {
+  local data_port sentinel_port
+  if [ "$ROLE" = "sentinel" ]; then
+    data_port="$MASTER_PORT"; sentinel_port="$PORT"
+  else
+    data_port="$PORT"; sentinel_port="26379"
+  fi
+
   echo
   log "下一步（可直接复制到其它机器执行）："
   case "$ROLE" in
@@ -644,12 +770,15 @@ next_steps() {
       ;;
     sentinel)
       echo "  # 在任一哨兵上核对拓扑"
-      echo "  redis-cli -p ${PORT} sentinel master ${MASTER_NAME}"
-      echo "  redis-cli -p ${PORT} sentinel sentinels ${MASTER_NAME}"
+      echo "  $(rcli_hint "$PORT") sentinel master ${MASTER_NAME}"
+      echo "  $(rcli_hint "$PORT") sentinel sentinels ${MASTER_NAME}"
+      echo "  $(rcli_hint "$PORT") sentinel get-master-addr-by-name ${MASTER_NAME}"
       ;;
   esac
   echo
-  echo "  客户端请走哨兵发现主库，不要写死 IP；端口放通：数据节点 6379（或本实例端口）、哨兵 26379。"
+  echo "  客户端请走哨兵发现主库，不要写死 IP；"
+  echo "  端口放通：数据节点 ${data_port}（各数据机之间）、哨兵 ${sentinel_port}（哨兵之间 + 客户端）。"
+  echo "  注意：Redis 与哨兵都设了密码，用 redis-cli 查询要带 -a '<密码>'；本机 redis-cli 在 ${BIN_DIR}/redis-cli。"
 }
 
 # =============================================================
@@ -717,6 +846,262 @@ do_uninstall() {
 }
 
 # =============================================================
+# failover：故障切换演练
+# =============================================================
+do_failover() {
+  if [ ! -x "${BIN_DIR}/redis-cli" ]; then
+    if [ -n "$PKG" ]; then
+      install_binaries
+    else
+      die "本机没有 ${BIN_DIR}/redis-cli：请在已部署的机器上执行，或加 --pkg <产物包>"
+    fi
+  fi
+  case "$FAILOVER_METHOD" in
+    active|kill) ;;
+    *) die "--method 只能是 active（主动切换）或 kill（真停主库）" ;;
+  esac
+  [ -n "$PASSWORD" ] || die "failover 需要 --password（哨兵与数据节点都设了密码）"
+
+  RCLI="${BIN_DIR}/redis-cli"
+  sent() { "$RCLI" -h "$SENTINEL_HOST" -p "$SENTINEL_PORT" -a "$PASSWORD" --no-auth-warning "$@" 2>/dev/null; }
+  sent_at() { local h="$1" p="$2"; shift 2; "$RCLI" -h "$h" -p "$p" -a "$PASSWORD" --no-auth-warning "$@" 2>/dev/null; }
+  dc()   { local h="$1" p="$2"; shift 2; "$RCLI" -h "$h" -p "$p" -a "$PASSWORD" --no-auth-warning "$@" 2>/dev/null; }
+  sfield() { # sfield <key>  从 sentinel master 里取字段
+    sent sentinel master "$MASTER_NAME" | tr -d '\r' | paste - - | awk -F'\t' -v k="$1" '$1==k{print $2; exit}'
+  }
+
+  # 自己 + 已知的其它哨兵，输出 "host port" 列表
+  sent_list() {
+    printf '%s %s\n' "$SENTINEL_HOST" "$SENTINEL_PORT"
+    sent sentinel sentinels "$MASTER_NAME" | tr -d '\r' | paste - - \
+      | awk -F'\t' '$1=="ip"{ip=$2} $1=="port"{print ip" "$2}'
+  }
+
+  # 各哨兵对「当前主库」的看法取多数派。单台哨兵卡在 failover 里时，
+  # 只看它一台会一直等到超时，所以这里问所有哨兵。
+  master_view() {
+    local h p out acc="" first="" top n
+    while read -r h p; do
+      [ -n "$h" ] || continue
+      out="$(sent_at "$h" "$p" sentinel get-master-addr-by-name "$MASTER_NAME" | tr '\n' ' ' | sed 's/ *$//')"
+      [ -n "$out" ] || continue
+      [ -z "$first" ] && first="$out"
+      acc="${acc}${out}
+"
+    done < <(sent_list)
+    [ -n "$acc" ] || { printf ''; return 0; }
+    top="$(printf '%s' "$acc" | sort | uniq -c | sort -rn | head -n 1)"
+    n="$(printf '%s' "$top" | awk '{print $1}')"
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    out="$(printf '%s' "$top" | awk '{$1=""; sub(/^ /,""); print}')"
+    if [ "${n:-0}" -ge 2 ]; then printf '%s' "$out"; else printf '%s' "$first"; fi
+  }
+
+  # 各哨兵视图一览（超时时打印，便于判断是谁卡住了）
+  dump_views() {
+    local h p out
+    while read -r h p; do
+      [ -n "$h" ] || continue
+      out="$(sent_at "$h" "$p" sentinel get-master-addr-by-name "$MASTER_NAME" | tr '\n' ' ' | sed 's/ *$//')"
+      printf '      %s:%s => %s\n' "$h" "$p" "${out:-（无响应）}"
+    done < <(sent_list)
+  }
+
+  echo "=============================================="
+  echo " 故障切换演练（method=${FAILOVER_METHOD}）"
+  echo "  哨兵地址  : ${SENTINEL_HOST}:${SENTINEL_PORT}"
+  echo "  监控名    : ${MASTER_NAME}"
+  echo "  等待上限  : ${TMO}s"
+  echo "=============================================="
+
+  # ---------- 预检：拓扑得是健康的，否则演练结果没有意义 ----------
+  [ "$(sent ping)" = "PONG" ] || die "连不上哨兵 ${SENTINEL_HOST}:${SENTINEL_PORT}（检查地址 / 端口 / 密码）"
+
+  local pre_flags
+  pre_flags="$(sfield flags)"
+  case "$pre_flags" in
+    *failover_in_progress*)
+      die "哨兵当前仍在处理上一次故障切换（flags=${pre_flags}）。
+        连续两次演练之间要留时间让它收敛（failover-timeout=60s，建议间隔 1~2 分钟）。
+        现在可以用 ./deploy-node.sh status 或 sentinel master ${MASTER_NAME} 观察，收敛后再跑。" ;;
+  esac
+
+  local old_addr old_flags slaves peers epoch_before
+  old_addr="$(master_view)"
+  [ -n "$old_addr" ] || die "哨兵不认识监控名 ${MASTER_NAME}（用 --master-name 指定正确的名字）"
+  old_flags="$(sfield flags)"
+  slaves="$(sfield num-slaves)"
+  peers="$(sfield num-other-sentinels)"
+  epoch_before="$(sfield config-epoch)"
+
+  echo
+  log "演练前拓扑：master=${old_addr}｜flags=${old_flags}｜slaves=${slaves}｜other-sentinels=${peers}｜epoch=${epoch_before}"
+  case "$old_flags" in
+    *s_down*|*odown*) die "主库当前已是 ${old_flags} 状态，请先恢复再演练" ;;
+  esac
+  [ "${slaves:-0}" -ge 1 ] 2>/dev/null || die "没有可用从库（num-slaves=${slaves}），切换无从谈起"
+
+  local old_host old_port
+  old_host="$(printf '%s' "$old_addr" | awk '{print $1}')"
+  old_port="$(printf '%s' "$old_addr" | awk '{print $2}')"
+
+  # 写一个探针键，切换后用它验证数据没丢
+  local probe="deploy-node-failover:$(date +%s)"
+  dc "$old_host" "$old_port" set "$probe" ok >/dev/null || die "无法写入主库 ${old_addr}（密码 / 网络？）"
+  # WAIT：等这个键至少复制到 1 个从库再动手，否则「切换后读不到」只说明复制没跟上，
+  # 而不是切换丢了数据——不这样做演练的结论会失真
+  local acked
+  acked="$(dc "$old_host" "$old_port" wait 1 5000 | head -n 1)"
+  if [ "${acked:-0}" -ge 1 ] 2>/dev/null; then
+    log "已在主库写入探针键 ${probe}，并确认同步到 ${acked} 个从库"
+  else
+    warn "探针键 ${probe} 未能在 5s 内复制到任何从库（WAIT 返回 ${acked:-?}）：
+        切换到从库后可能读不到它，这是复制延迟导致的，不代表切换丢数据"
+  fi
+
+  # ---------- 触发 ----------
+  local unit="redis.service"
+  echo
+  if [ "$FAILOVER_METHOD" = "kill" ]; then
+    # 真停主库只能在主库本机执行（本脚本不远程操作别的机器）：
+    # 主库地址是本机内网 IP，或单机测试模式下主库就在 127.0.0.1
+    if [ "$old_host" = "127.0.0.1" ] || [ "$HOST_IP" = "$old_host" ]; then
+      :
+    else
+      die "--method kill 需在**主库机器**（${old_host}）上执行；当前机器是 ${HOST_IP}。
+        想从任意机器触发请用 --method active（SENTINEL FAILOVER，不停进程）"
+    fi
+    [ -f "${UNIT_DIR}/redis-${old_port}.service" ] && unit="redis-${old_port}.service"
+    log "停止主库：systemctl stop ${unit}（模拟真实宕机）"
+    systemctl stop "$unit" || die "停止 ${unit} 失败"
+  else
+    log "触发主动切换：SENTINEL FAILOVER ${MASTER_NAME}"
+    sent sentinel failover "$MASTER_NAME" >/dev/null || true
+  fi
+
+  # ---------- 等主库变更 ----------
+  echo
+  local i new_addr="" wait_flags
+  for i in $(seq 1 "$TMO"); do
+    new_addr="$(master_view)"
+    if [ -n "$new_addr" ] && [ "$new_addr" != "$old_addr" ]; then break; fi
+    if [ $((i % 5)) -eq 0 ]; then
+      wait_flags="$(sfield flags)"
+      echo "    ...等待切换（${i}s）flags=${wait_flags:-?}"
+    fi
+    sleep 1
+  done
+  if [ -z "$new_addr" ] || [ "$new_addr" = "$old_addr" ]; then
+    echo "    各哨兵当前看到的主库：" >&2
+    dump_views >&2
+    [ -f "${LOG_DIR}/sentinel-${SENTINEL_PORT}.log" ] && {
+      echo "    ${LOG_DIR}/sentinel-${SENTINEL_PORT}.log 尾部：" >&2
+      tail -n 12 "${LOG_DIR}/sentinel-${SENTINEL_PORT}.log" | sed 's/^/      /' >&2
+    }
+    die "${TMO}s 内主库未变更。常见原因：① 可用哨兵不足 quorum（多数派）；
+        ② 从库对哨兵不可达（announce-ip / 防火墙）；③ 哨兵卡在上一次切换里。
+        可用 --timeout 加长等待，或先跑 ./deploy-node.sh status 看拓扑。"
+  fi
+  ok "主库已切换：${old_addr}  ->  ${new_addr}"
+
+  local new_host new_port
+  new_host="$(printf '%s' "$new_addr" | awk '{print $1}')"
+  new_port="$(printf '%s' "$new_addr" | awk '{print $2}')"
+
+  # ---------- 校验新主库 ----------
+  [ "$(dc "$new_host" "$new_port" ping)" = "PONG" ] || die "新主库 ${new_addr} 不可达"
+  [ "$(dc "$new_host" "$new_port" info replication | tr -d '\r' | awk -F: '$1=="role"{print $2}')" = "master" ] \
+    || die "新主库 ${new_addr} 的角色不是 master"
+  ok "新主库可写（role=master, PONG）"
+
+  if [ "$(dc "$new_host" "$new_port" get "$probe")" = "ok" ]; then
+    ok "切换前写入的数据仍在（${probe}）"
+  else
+    warn "切换前写入的探针键 ${probe} 没读到——数据可能未同步到该从库，请检查 repl-backlog / 同步延迟"
+  fi
+  dc "$new_host" "$new_port" del "$probe" >/dev/null 2>&1 || true
+
+  # ---------- 等旧主库与其余从库收敛 ----------
+  echo
+  log "等待拓扑收敛（旧主库降级、从库改指向新主库）"
+  local iplist conv
+  # sentinel replicas 是「字段名一行、值一行」的形式，先 paste 成对再取 ip/port
+  iplist="$(sent sentinel replicas "$MASTER_NAME" | tr -d '\r' | paste - - \
+            | awk -F'\t' '$1=="ip"{ip=$2} $1=="port"{print ip" "$2}')"
+  [ -n "$iplist" ] || warn "哨兵暂时没报出从库列表"
+  printf '%s\n' "$iplist" | while read -r ip port; do
+    [ -n "$ip" ] || continue
+    [ "$ip" = "$new_host" ] && [ "$port" = "$new_port" ] && continue
+    # kill 方式下，被我们停掉的旧主库当然连不上，等它拉起来时再单独验证
+    if [ "$FAILOVER_METHOD" = "kill" ] && [ "$ip" = "$old_host" ] && [ "$port" = "$old_port" ]; then
+      printf '  - %s:%s 是刚被停掉的原主库，拉起后再验证\n' "$ip" "$port"
+      continue
+    fi
+    conv="no"
+    for i in $(seq 1 60); do
+      if [ "$(dc "$ip" "$port" info replication | tr -d '\r' | awk -F: '$1=="role"{print $2}')" = "slave" ] &&
+         [ "$(dc "$ip" "$port" info replication | tr -d '\r' | awk -F: '$1=="master_link_status"{print $2}')" = "up" ]; then
+        conv="yes"; break
+      fi
+      sleep 1
+    done
+    if [ "$conv" = "yes" ]; then
+      printf '  \033[32m✔\033[0m %s:%s 已作为从库连上新主库\n' "$ip" "$port"
+    else
+      printf '  \033[31m✘\033[0m %s:%s 未在 60s 内完成重配置\n' "$ip" "$port"
+    fi
+  done
+
+  # ---------- kill 方式：把原主库拉回来当从库 ----------
+  if [ "$FAILOVER_METHOD" = "kill" ] && [ "$KEEP_DOWN" != "yes" ]; then
+    echo
+    log "把原主库拉回来：systemctl start ${unit}"
+    systemctl start "$unit" || warn "启动 ${unit} 失败"
+    local back="no"
+    for i in $(seq 1 60); do
+      if [ "$(dc "$old_host" "$old_port" info replication | tr -d '\r' | awk -F: '$1=="role"{print $2}')" = "slave" ]; then
+        back="yes"; break
+      fi
+      sleep 1
+    done
+    if [ "$back" = "yes" ]; then
+      # 降级成功，但可能还在追数据，再等 link 变 up，避免误报「已恢复」
+      for i in $(seq 1 60); do
+        if [ "$(dc "$old_host" "$old_port" info replication | tr -d '\r' | awk -F: '$1=="master_link_status"{print $2}')" = "up" ]; then
+          break
+        fi
+        sleep 1
+      done
+      if [ "$(dc "$old_host" "$old_port" info replication | tr -d '\r' | awk -F: '$1=="master_link_status"{print $2}')" = "up" ]; then
+        ok "原主库 ${old_addr} 已降级为从库并同步完成（link=up）"
+      else
+        warn "原主库 ${old_addr} 已降级为从库，但仍在同步数据（link 还不是 up），稍后用 status 复查"
+      fi
+    else
+      warn "原主库 ${old_addr} 尚未变回从库，稍等再看：info replication"
+    fi
+  fi
+
+  # ---------- 汇总 ----------
+  local epoch_after old_state
+  epoch_after="$(sfield config-epoch)"
+  if [ "$FAILOVER_METHOD" = "kill" ]; then
+    if [ "$KEEP_DOWN" = "yes" ]; then old_state="按 --keep-down 保持停止"; else old_state="已拉回并降级为从库"; fi
+  else
+    old_state="未停进程（主动切换）"
+  fi
+  echo
+  echo "=============================================="
+  echo " 演练完成"
+  echo "  新主库      : ${new_addr}"
+  echo "  旧主库      : ${old_addr}（${old_state}）"
+  echo "  config-epoch: ${epoch_before} -> ${epoch_after}"
+  echo "  哨兵视图    : num-slaves=$(sfield num-slaves) other-sentinels=$(sfield num-other-sentinels)"
+  echo "=============================================="
+  echo "  提示：客户端应通过哨兵发现主库；如果客户端写死了旧主库 IP，现在会连不上。"
+}
+
+# =============================================================
 # single：单机测试环境（显式声明）
 # =============================================================
 do_single() {
@@ -734,8 +1119,13 @@ do_single() {
 # 主流程
 # =============================================================
 case "$ROLE" in
+  ""|-h|--help|help)
+    sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
   status)    do_status ;;
   uninstall) do_uninstall ;;
+  failover)  do_failover ;;
   single)    do_single ;;
   master|replica|sentinel)
     case "$ROLE" in
@@ -769,6 +1159,7 @@ case "$ROLE" in
 
     install_binaries
     ensure_user_dirs
+    preflight_master_reachable
 
     if [ "$ROLE" = "sentinel" ]; then
       gen_sentinel_conf | write_file "$SENTINEL_CONF_FILE" 0640
@@ -797,5 +1188,5 @@ case "$ROLE" in
 
     next_steps
     ;;
-  *) die "用法：$0 {master|replica|sentinel|single|status|uninstall} [--help]" ;;
+  *) die "用法：$0 {master|replica|sentinel|single|failover|status|uninstall} [--help]" ;;
 esac
