@@ -26,10 +26,10 @@
 
 | 分支 | Redis 线 | 默认版本 | 许可 | 滚动 Release |
 |---|---|---|---|---|
-| **`main`**（当前分支） | 8.x 线 | 8.10.3 | RSALv2 / SSPLv1 / AGPLv3 | `latest` |
+| **`main`**（当前分支） | 8.x 线 | 8.12.2 | RSALv2 / SSPLv1 / AGPLv3 | `latest` |
 | **`7.x`** | 7.x 线 | 7.2.17 | BSD-3-Clause | `latest-7.x` |
 
-- 两条线的**稳定版 tag 命名一致**：`vRedis-x.y.z`（例如 `vRedis-8.10.3`、`vRedis-7.2.17`）。
+- 两条线的**稳定版 tag 命名一致**：`vRedis-x.y.z`（例如 `vRedis-8.12.2`、`vRedis-7.2.17`）。
 - 每个分支的 CI 只监听自己的分支（`main` 分支听 `main`/`master`，`7.x` 分支听 `7.x`），互不触发。
 - 为什么拆分支：Redis 8.10 起官方重写了顶层 Makefile，`make` 会连带编译随包的 bundled modules（需要
   LLVM 21 + Rust 1.94 + CMake 3.25~3.31.6），与 7.x 线「裸跑 make 只编核心」的路径差别很大；
@@ -66,9 +66,9 @@
 
 | Redis 版本 | 许可协议 | x86_64 (CentOS 7.6) | aarch64 (麒麟 V10 SP3) | 说明 |
 |---|---|---|---|---|
-| **8.10.3** | **RSALv2 / SSPLv1 / AGPLv3** | **✅ 默认** | **✅ 默认** | **当前最新版**（2026-10-26，安全版本）；仅核心，见下方说明 |
-| 8.4.8 / 8.6.8 / 8.8.4 | 三许可 | ✅ | ✅ | 8.10 之前的 8.x 线；仅核心（均为 2026-10-26 安全版本） |
-| 8.0.6 / 8.2.11 | RSALv2 / SSPLv1 / AGPLv3 | ✅ | ✅ | 仅核心（core-only） |
+| **8.12.2** | **RSALv2 / SSPLv1 / AGPLv3** | **✅ 默认** | **✅ 默认** | **当前最新版**（2026-12-08 安全版本）；仅核心，见下方说明 |
+| 8.10.5 / 8.8.6 / 8.6.10 / 8.4.10 / 8.2.13 | 三许可 | ✅ | ✅ | 8.12 之前的 8.x 线；仅核心（均为 2026-12-08 安全版本） |
+| 8.0.6 | RSALv2 / SSPLv1 / AGPLv3 | ✅ | ✅ | 仅核心（core-only） |
 | 7.4.12 | RSALv2 / SSPLv1 | ✅ | ✅ | 协议变更为源码可用许可（2026-10-26 安全版本） |
 | **7.2.17** | **BSD-3-Clause** | ✅ | ✅ | **最后一个 BSD 协议版本**；本仓库 `7.x` 分支的默认版本 |
 | 6.2.24 / 7.0.15 | BSD-3-Clause | ✅ | ✅ | 需 GCC ≥ 5.1（devtoolset） |
@@ -77,9 +77,15 @@
 说明：
 
 - **✅** = 本项目工具链（GCC 10.2）满足要求，可直接构建；产物运行要求 `glibc ≥ 2.17`。
+- **安全更新（2026-12-08）**：8.12.2 / 8.10.5 / 8.8.6 / 8.6.10 / 8.4.10 / 8.2.13 修复了
+  「客户端用户被删除或认证被撤销后，排队在 `MULTI`/`EXEC` 中或阻塞唤醒的命令仍以 default 用户执行」的 ACL 绕过。
+  其中 **8.12.2 还额外修复**：Lua 调试器（`SCRIPT DEBUG`）跨 ACL 越权与 use-after-free、
+  **Sentinel 把 hello 消息里的 runid/地址未加引号写入 `sentinel.conf` 导致可注入配置行（可致 RCE）**、
+  Vector Sets 嵌套 JSON 导致崩溃。**Sentinel 那条只进 8.12 线**，用哨兵的项目建议升到 8.12.2。
+  另 2026-12-04 的 8.10.4 / 8.8.5 / 8.6.9 / 8.4.9 / 8.2.12（HIGH）修了 TLS 握手挂起（>1024 连接）、
+  特定 listpack 长度不可互读、`ZRANGESTORE` use-after-free，8.10.x 升级时请直接到 8.10.5。
 - **安全更新（2026-10-26）**：8.10.3 / 8.8.4 / 8.6.8 / 8.4.8 / 8.2.11 / 7.4.12 / 7.2.17 修复了
   cluster 模式下经 cluster bus 传播超过 4GB 的 `PUBLISH`/`SPUBLISH` 消息时的堆缓冲区溢出。
-  运行在 cluster 模式、且 bus 端口对不可信网络可达的实例应尽快升级到对应补丁版本。
   8.10.2 另修复了「事务内已排队命令在事务执行前被撤销 ACL 仍可访问键」与 cluster bus 缺少
   认证的问题（新增 `cluster-bus-port-protected-mode`，默认 `no`）。
 - **仅核心（core-only）**：Redis 8.10 起官方源码包已捆绑 RediSearch / RedisJSON / RedisTimeSeries /
@@ -88,11 +94,13 @@
   因此 8.x 线固定 `make build redis` 只编核心。
   产物 = 完整核心：KV、持久化（RDB/AOF）、主从复制、Cluster、Sentinel、TLS、Lua/函数脚本。
   需要 JSON / Search / TimeSeries 等模块时，请在更高 glibc 基线的机器（如麒麟 V10 SP3 本机）自行编译并单独加载。
-- Redis 官方自 8.x 起已不再把 CentOS / RHEL 7 列入测试矩阵；8.10.3 的构建体系与 8.10.1 逐字节一致
-  （顶层 `Makefile`、`scripts/build.sh`、`src/Makefile` 均未改动，仅核心源码与模块引用号变化），
-  而 8.10.1 已在本项目工具链下实测通过核心编译；升级后仍建议先小范围验证。
-  遇到编译报错可加 `--build-arg DEVTOOLSET=devtoolset-12`（GCC 12.2）重试。
-- 构建任意版本：手动触发 CI，或本地 `./build.sh build 8.10.3`。
+- **8.12 的构建脚本变化**：顶层 `Makefile` 的 `install` 变成 `make deploy`（`scripts/deploy.sh`）的别名，
+  且默认会连带编译/安装所有随包模块；同时核心新增 `deps/croaring` 依赖。本项目已适配：
+  `make build redis` 只编核心，安装改为 `make install redis SKIP_BUILD=1 PREFIX=...`（8.12+ 才走这条；
+  8.10.x 及更早仍是 `make install PREFIX=...`）。
+- Redis 官方自 8.x 起已不再把 CentOS / RHEL 7 列入测试矩阵；8.12.2 在本项目工具链下编译通过后
+  仍建议先小范围验证。遇到编译报错可加 `--build-arg DEVTOOLSET=devtoolset-12`（GCC 12.2）重试。
+- 构建任意版本：手动触发 CI，或本地 `./build.sh build 8.12.2`。
 
 ### Redis 许可说明（重要）
 
@@ -119,7 +127,7 @@ Redis 7.4 变更了许可，8.0 起又**加回** AGPLv3 选项。按版本区间
 
 **一句话结论**：
 
-- 只是**自建自用 / 生产内网升级** → **8.10.3 放心用**，许可选 AGPLv3 最省事。
+- 只是**自建自用 / 生产内网升级** → **8.12.2 放心用**，许可选 AGPLv3 最省事。
 - 要**对外分发** → 带上许可证原文（本项目已自动处理，无需手工干预）。
 - 要**做 Redis-as-a-Service 或嵌进闭源商业产品** → **不要依赖 8.x 的标准许可**，要么买商用许可，
   要么留在 **7.2.17（BSD）**（本仓库 `7.x` 分支）。
@@ -178,14 +186,14 @@ Redis 7.4 变更了许可，8.0 起又**加回** AGPLv3 选项。按版本区间
 # 1b. 仅构建 aarch64 镜像（x86_64 主机需先注册 QEMU，脚本会自动处理）
 ./build.sh image aarch64
 
-# 2a. 构建默认版本（8.10.3）本机架构产物
+# 2a. 构建默认版本（8.12.2）本机架构产物
 ./build.sh build
 
 # 2b. 指定版本 + 架构 + 分配器
-./build.sh build 8.10.3 aarch64 auto
+./build.sh build 8.12.2 aarch64 auto
 
 # 2c. 一次构建 x86_64 + aarch64 两套
-./build.sh all 8.10.3
+./build.sh all 8.12.2
 
 # 产物输出到 ./dist/redis-<版本>-<架构>/
 ```
@@ -196,13 +204,13 @@ Redis 7.4 变更了许可，8.0 起又**加回** AGPLv3 选项。按版本区间
 docker build -t redis-builder:el7 .
 
 docker run --rm -v "$PWD/dist:/opt/dist" redis-builder:el7 \
-  --redis-version 8.10.3 --malloc auto --smoke yes --output /opt/dist
+  --redis-version 8.12.2 --malloc auto --smoke yes --output /opt/dist
 
 # aarch64（需 QEMU 已注册：docker run --privileged --rm tonistiigi/binfmt --install arm64）
 docker buildx build --platform linux/arm64 \
   --build-arg BASE_IMAGE=arm64v8/centos:7 -t redis-builder:el7-arm --load .
 docker run --rm --platform linux/arm64 -v "$PWD/dist:/opt/dist" redis-builder:el7-arm \
-  --redis-version 8.10.3 --output /opt/dist
+  --redis-version 8.12.2 --output /opt/dist
 ```
 
 ### 方式三：目标机原生编译（麒麟 / 信创推荐）
@@ -216,7 +224,7 @@ docker run --rm --platform linux/arm64 -v "$PWD/dist:/opt/dist" redis-builder:el
 ./build-native.sh
 
 # 指定版本 / 分配器 / 开启 TLS
-./build-native.sh 8.10.3 jemalloc yes
+./build-native.sh 8.12.2 jemalloc yes
 
 # 需要脚本代为安装依赖（yum/dnf/apt）
 ./build-native.sh --install-deps
@@ -229,7 +237,7 @@ docker run --rm --platform linux/arm64 -v "$PWD/dist:/opt/dist" redis-builder:el
 
 | 命令行参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `--redis-version` | `REDIS_VERSION` | `8.10.3` | Redis 版本号 |
+| `--redis-version` | `REDIS_VERSION` | `8.12.2` | Redis 版本号 |
 | `--prefix` | `REDIS_PREFIX` | `/usr/local` | `make install PREFIX=` 安装前缀 |
 | `--output` | `OUTPUT_DIR` | `/opt/dist` | 产物输出目录 |
 | `--malloc` | `REDIS_MALLOC` | `auto` | `auto` \| `jemalloc` \| `libc` |
@@ -295,20 +303,20 @@ make ... CFLAGS="-march=armv8-a+crc -O2"
 
 | 触发方式 | 场景 | 构建内容 | Release |
 |---|---|---|---|
-| push 到 `main` / `master` | **主线版本（8.x 线）** | 默认版本 8.10.3（x86_64 + aarch64） | `latest`（滚动覆盖）**+ `vRedis-8.10.3`（按版本独立）** |
+| push 到 `main` / `master` | **主线版本（8.x 线）** | 默认版本 8.12.2（x86_64 + aarch64） | `latest`（滚动覆盖）**+ `vRedis-8.12.2`（按版本独立）** |
 | git tag `vRedis-x.y.z` | **稳定版** | 仅该版本（x86_64 + aarch64） | tag 同名 Release（固化） |
 | GitHub 手动触发 | 任意版本/分配器/架构 | 按输入构建 | `vRedis-{版本}` |
 
 **每个版本都有自己的 Release**：主线构建除更新滚动 `latest` 外，还会创建（或更新）`vRedis-<版本>`，
-所以 `vRedis-8.10.3`、`vRedis-7.2.17` 各自是一个独立标签，可以直接按版本下载与回滚；
+所以 `vRedis-8.12.2`、`vRedis-7.2.17` 各自是一个独立标签，可以直接按版本下载与回滚；
 滚动 `latest` 只保留**当前默认版本**的两个架构产物，不会混入历史版本。
 
 ```bash
-# 发布稳定版 Redis 8.10.3
-git tag vRedis-8.10.3 && git push --tags
+# 发布稳定版 Redis 8.12.2
+git tag vRedis-8.12.2 && git push --tags
 
 # 更新稳定版（同版本重打 tag）
-git tag -f vRedis-8.10.3 && git push --force --tags
+git tag -f vRedis-8.12.2 && git push --force --tags
 ```
 
 ## 一键安装 / 更新（推荐）
@@ -318,8 +326,8 @@ git tag -f vRedis-8.10.3 && git push --force --tags
 
 ```bash
 # 1) 解压产物包（在目标机执行）
-tar xzf redis-8.10.3-aarch64.tar.gz
-cd redis-8.10.3-aarch64
+tar xzf redis-8.12.2-aarch64.tar.gz
+cd redis-8.12.2-aarch64
 
 # 2) 一键安装 / 更新
 sudo ./install.sh
@@ -344,7 +352,7 @@ systemd 单元 → `/etc/systemd/system/redis.service`（自动 `enable`）、�
 常用参数：`--pkg <包>`、`--from <路径>`、`--dir <目录>`、`--prefix <目录>`、`--force`、
 `--check`、`--no-systemd`、`--no-config`、`--uninstall`（完整说明见 `./install.sh --help`）。
 
-> 未解压时也可直接安装：`sudo ./install.sh --from redis-8.10.3-aarch64.tar.gz`
+> 未解压时也可直接安装：`sudo ./install.sh --from redis-8.12.2-aarch64.tar.gz`
 
 ## 哨兵模式测试部署（一台机器验证 1 主 2 从 3 哨兵）
 
@@ -355,18 +363,18 @@ systemd 单元 → `/etc/systemd/system/redis.service`（自动 `enable`）、�
 
 ```bash
 # 部署 + 完整验证（含一次 SENTINEL FAILOVER），端口用默认值
-sudo ./deploy-sentinel.sh --pkg redis-8.10.3-x86_64.tar.gz
+sudo ./deploy-sentinel.sh --pkg redis-8.12.2-x86_64.tar.gz
 
 # 自定义端口：第一个是主库，其余是从库；逗号或空格分隔都可以
-sudo ./deploy-sentinel.sh --pkg redis-8.10.3-x86_64.tar.gz \
+sudo ./deploy-sentinel.sh --pkg redis-8.12.2-x86_64.tar.gz \
   --ports 16379,16380,16381 --sentinel-ports 26379,26380,26381
 
 # 只要 1 主 1 从 1 哨兵（quorum 自动取多数派，这里为 1）
-sudo ./deploy-sentinel.sh --pkg redis-8.10.3-x86_64.tar.gz \
+sudo ./deploy-sentinel.sh --pkg redis-8.12.2-x86_64.tar.gz \
   --ports 16379,16380 --sentinel-ports 26379
 
 # 只验证拓扑与复制，不做切换
-sudo ./deploy-sentinel.sh --pkg ./redis-8.10.3-x86_64 --no-failover
+sudo ./deploy-sentinel.sh --pkg ./redis-8.12.2-x86_64 --no-failover
 
 # 查看当前拓扑 / 清理（端口自动沿用部署时记录在 basedir/topology.conf 的值）
 ./deploy-sentinel.sh --status
@@ -425,7 +433,7 @@ sudo ./deploy-node.sh sentinel --master-host <A的IP> --password 'YourPass' --qu
 
 关于二进制：脚本会用**包里的**还是机器上已有的？给了 `--pkg` 就以**包为准**——脚本把「版本 + 构建号」
 一起比对（同版本不同时间构建出来的 `build=` 不同），一致才跳过，不同则覆盖安装并打印
-`替换 8.10.3/9ef446f7699b27e5 -> 7.2.17/72db2533c8c6723a` 这样的明细；没给 `--pkg` 时会打印
+`替换 8.12.2/9ef446f7699b27e5 -> 7.2.17/72db2533c8c6723a` 这样的明细；没给 `--pkg` 时会打印
 一行「使用机器上已有的 redis-server（版本/构建号）」，不会有黑盒跳过。部署前还会先连一下主库，
 把「连不上 / 密码不对 / 连到的其实是一台哨兵」这三种常见填错直接指出来。
 
@@ -565,8 +573,8 @@ requirepass <sentinel-pass>   # 只保护哨兵自身的 SENTINEL 命令，可�
 **第 1 步：三台机器都装二进制**（产物包里有 `install.sh`）
 
 ```bash
-tar xzf redis-8.10.3-x86_64.tar.gz
-cd redis-8.10.3-x86_64
+tar xzf redis-8.12.2-x86_64.tar.gz
+cd redis-8.12.2-x86_64
 sudo ./install.sh        # 装二进制 + /etc/redis/redis.conf + systemd 单元，不会自动启动
 ```
 
@@ -776,9 +784,9 @@ redis-cli -a '<password>' bgsave && sleep 2      # 落盘最新数据
 sudo systemctl stop redis
 
 # 3. 替换二进制（只换可执行文件，配置与数据目录不动）
-sudo cp dist/redis-8.10.3-x86_64/redis-server  /usr/local/bin/redis-server
-sudo cp dist/redis-8.10.3-x86_64/redis-cli     /usr/local/bin/redis-cli
-sudo cp dist/redis-8.10.3-x86_64/redis-sentinel /usr/local/bin/redis-sentinel 2>/dev/null || true
+sudo cp dist/redis-8.12.2-x86_64/redis-server  /usr/local/bin/redis-server
+sudo cp dist/redis-8.12.2-x86_64/redis-cli     /usr/local/bin/redis-cli
+sudo cp dist/redis-8.12.2-x86_64/redis-sentinel /usr/local/bin/redis-sentinel 2>/dev/null || true
 
 # 4. 启动并验证
 sudo systemctl start redis
@@ -909,9 +917,9 @@ Unlike nginx, Redis has far fewer dynamic dependencies but much stricter compile
 
 | Version | License | x86_64 | aarch64 | Note |
 |---|---|---|---|---|
-| **8.10.3** | **RSALv2 / SSPLv1 / AGPLv3** | **✅ default** | **✅ default** | **Latest** (2026-10-26, security release); core-only |
-| 8.4.8 / 8.6.8 / 8.8.4 | tri-license | ✅ | ✅ | 8.x line prior to 8.10; core-only (all 2026-10-26 security releases) |
-| 8.0.6 / 8.2.11 | RSALv2 / SSPLv1 / AGPLv3 | ✅ | ✅ | core-only build |
+| **8.12.2** | **RSALv2 / SSPLv1 / AGPLv3** | **✅ default** | **✅ default** | **Latest** (2026-12-08, security release); core-only |
+| 8.10.5 / 8.8.6 / 8.6.10 / 8.4.10 / 8.2.13 | tri-license | ✅ | ✅ | 8.x line prior to 8.12; core-only (all 2026-12-08 security releases) |
+| 8.0.6 | RSALv2 / SSPLv1 / AGPLv3 | ✅ | ✅ | core-only build |
 | 7.4.12 | RSALv2 / SSPLv1 | ✅ | ✅ | Source-available licensing (2026-10-26 security release) |
 | **7.2.17** | **BSD-3-Clause** | ✅ | ✅ | **Last BSD release**; default of the `7.x` branch |
 | 6.2.24 / 7.0.15 | BSD-3-Clause | ✅ | ✅ | Requires GCC ≥ 5.1 |
@@ -923,16 +931,24 @@ Unlike nginx, Redis has far fewer dynamic dependencies but much stricter compile
   CMake 3.25–3.31.6**, which a glibc 2.17 toolchain cannot provide. The 8.x line therefore pins
   `make build redis` (core only): KV, persistence (RDB/AOF), replication, Cluster, Sentinel, TLS, scripting.
   Need JSON/Search? Build those modules yourself on a newer-glibc host (e.g. Kylin V10 SP3) and load them separately.
+- **Redis 8.12 build-system change**: the top-level `install` target became an alias for `deploy`
+  (`scripts/deploy.sh`) and by default also builds/installs every bundled module; core also gained a
+  `deps/croaring` dependency. This project adapts: core is built with `make build redis` and installed with
+  `make install redis SKIP_BUILD=1 PREFIX=…` (8.12+ only; 8.10.x and earlier still use `make install PREFIX=…`).
+- **Security updates (2026-12-08)**: 8.12.2 / 8.10.5 / 8.8.6 / 8.6.10 / 8.4.10 / 8.2.13 fix an ACL bypass
+  (commands queued in `MULTI`/`EXEC` or woken blocked clients still ran as the `default` user after the
+  client's user was deleted or its auth revoked). **8.12.2 additionally fixes**: a Lua debugger (`SCRIPT DEBUG`)
+  cross-ACL use-after-free, a **Sentinel config-injection (unquoted runid/address from hello messages written
+  to `sentinel.conf`, potentially RCE)**, and a Vector Sets crash. The Sentinel fix is in 8.12 only — projects
+  running Sentinel should move to 8.12.2. The 2026-12-04 HIGH releases (8.10.4 / 8.8.5 / 8.6.9 / 8.4.9 /
+  8.2.12) fixed a TLS handshake hang beyond 1024 connections, an unreadable listpack length, and a
+  `ZRANGESTORE` use-after-free; when upgrading the 8.10 line go straight to 8.10.5.
 - **Security updates (2026-10-26)**: 8.10.3 / 8.8.4 / 8.6.8 / 8.4.8 / 8.2.11 / 7.4.12 / 7.2.17 fix a heap
   buffer overflow when propagating a `PUBLISH`/`SPUBLISH` message larger than 4GB over the cluster bus.
-  Cluster-mode deployments whose bus port is reachable from untrusted networks should upgrade to the
-  corresponding patch. 8.10.2 additionally fixed ACL revocation not applying to commands already queued
-  in a transaction, and added `cluster-bus-port-protected-mode` (default `no`) to make an unauthenticated
-  cluster bus an explicit choice.
-- Upstream dropped CentOS/RHEL 7 from its test matrix at 8.x. 8.10.3 uses a build system byte-identical to
-  8.10.1 (`Makefile`, `scripts/build.sh` and `src/Makefile` are unchanged), and 8.10.1 has been verified to
-  compile core-only with this toolchain; still, validate on a small scale first. Retry with
-  `--build-arg DEVTOOLSET=devtoolset-12` (GCC 12.2) if you hit compiler errors.
+  8.10.2 additionally fixed ACL revocation not applying to commands already queued in a transaction, and
+  added `cluster-bus-port-protected-mode` (default `no`).
+- Upstream dropped CentOS/RHEL 7 from its test matrix at 8.x. Validate 8.12.2 on a small scale first.
+  Retry with `--build-arg DEVTOOLSET=devtoolset-12` (GCC 12.2) if you hit compiler errors.
 
 ### Licensing
 
@@ -950,7 +966,7 @@ Unlike nginx, Redis has far fewer dynamic dependencies but much stricter compile
 | Embedding in a closed-source product you sell | AGPLv3 / SSPLv1 copyleft reaches into your product; RSALv2 is looser but bars commercializing the software itself. |
 | Corporate policy forbids AGPL / mandates OSI | 8.x leaves only non-OSI options → stay on **7.2.17 (BSD)** or use Valkey (BSD-3-Clause). |
 
-**Bottom line**: internal use → 8.10.3 is fine; redistribution → ship the license text (handled here);
+**Bottom line**: internal use → 8.12.2 is fine; redistribution → ship the license text (handled here);
 managed service or closed-source embedding → don't rely on the standard 8.x licenses, stay on
 **7.2.17 (BSD)** or buy a commercial license.
 
@@ -967,8 +983,8 @@ managed service or closed-source embedding → don't rely on the standard 8.x li
 Each tarball is self-contained (`install.sh` + `deploy-sentinel.sh` + `redis.service` + `redis.conf` + `LICENSE` + `LICENSE.redis.txt` inside):
 
 ```bash
-tar xzf redis-8.10.3-aarch64.tar.gz
-cd redis-8.10.3-aarch64
+tar xzf redis-8.12.2-aarch64.tar.gz
+cd redis-8.12.2-aarch64
 sudo ./install.sh          # install, or in-place update (auto version compare)
 ./install.sh --check       # dry run: show what would happen
 ```
@@ -978,9 +994,9 @@ sudo ./install.sh          # install, or in-place update (auto version compare)
 ```bash
 ./build.sh image                 # build builder image for host arch
 ./build.sh image aarch64         # build aarch64 builder image (auto-registers QEMU)
-./build.sh build                 # build default version (8.10.3)
-./build.sh build 8.10.3 aarch64  # version + arch
-./build.sh all 8.10.3            # both arches
+./build.sh build                 # build default version (8.12.2)
+./build.sh build 8.12.2 aarch64  # version + arch
+./build.sh all 8.12.2            # both arches
 ```
 
 Raw `docker` equivalent:
@@ -988,14 +1004,14 @@ Raw `docker` equivalent:
 ```bash
 docker build -t redis-builder:el7 .
 docker run --rm -v "$PWD/dist:/opt/dist" redis-builder:el7 \
-  --redis-version 8.10.3 --malloc auto --smoke yes --output /opt/dist
+  --redis-version 8.12.2 --malloc auto --smoke yes --output /opt/dist
 ```
 
 ### Option 4: Native build on the target host (Kylin / offline)
 
 ```bash
 ./build-native.sh                    # auto-detects OS / glibc / gcc / page size
-./build-native.sh 8.10.3 jemalloc yes # version / allocator / TLS
+./build-native.sh 8.12.2 jemalloc yes # version / allocator / TLS
 ./build-native.sh --install-deps      # let it install build deps via yum/dnf/apt
 ```
 
@@ -1005,7 +1021,7 @@ Native builds link the host's own OpenSSL/systemd and are the safest path for TL
 
 | Flag | Env var | Default | Description |
 |---|---|---|---|
-| `--redis-version` | `REDIS_VERSION` | `8.10.3` | Redis version |
+| `--redis-version` | `REDIS_VERSION` | `8.12.2` | Redis version |
 | `--prefix` | `REDIS_PREFIX` | `/usr/local` | `make install PREFIX=` |
 | `--output` | `OUTPUT_DIR` | `/opt/dist` | Artifact output dir |
 | `--malloc` | `REDIS_MALLOC` | `auto` | `auto` \| `jemalloc` \| `libc` |
@@ -1036,11 +1052,11 @@ Native builds link the host's own OpenSSL/systemd and are the safest path for TL
 
 | Trigger | Builds | Release |
 |---|---|---|
-| push to `main` / `master` | default version 8.10.3 (both arches) | `latest` (rolling) **+ `vRedis-8.10.3` (per version)** |
+| push to `main` / `master` | default version 8.12.2 (both arches) | `latest` (rolling) **+ `vRedis-8.12.2` (per version)** |
 | tag `vRedis-x.y.z` | that version only | tag-named release (frozen) |
 | manual dispatch | any version/allocator/arch | `vRedis-{version}` |
 
-Every build also lands in a **version-specific release** (`vRedis-x.y.z`), so 8.10.3 and 7.2.17
+Every build also lands in a **version-specific release** (`vRedis-x.y.z`), so 8.12.2 and 7.2.17
 each keep their own tag and assets; the rolling `latest` only carries the current default version.
 
 ## Production Sentinel topology (multi-host)
@@ -1109,7 +1125,7 @@ Notes that bite in practice:
 
 ```bash
 # 1) every host: unpack the release tarball and install the binaries
-tar xzf redis-8.10.3-x86_64.tar.gz && cd redis-8.10.3-x86_64
+tar xzf redis-8.12.2-x86_64.tar.gz && cd redis-8.12.2-x86_64
 sudo ./install.sh                    # binaries + /etc/redis/redis.conf + unit; does NOT start it
 
 # 2) node-a: set bind/requirepass/masterauth/replica-announce-ip in /etc/redis/redis.conf

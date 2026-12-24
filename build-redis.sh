@@ -7,13 +7,13 @@
 #
 # 用法示例：
 #   docker run --rm -v /opt/redis-dist:/opt/dist redis-builder:7.6 \
-#     --redis-version 8.10.3
+#     --redis-version 8.12.2
 #
 #   docker run --rm -v /opt/redis-dist:/opt/dist redis-builder:7.6 \
-#     --redis-version 8.10.3 --malloc jemalloc --tls yes --smoke yes
+#     --redis-version 8.12.2 --malloc jemalloc --tls yes --smoke yes
 #
 # 参数（均可换成同名环境变量，命令行优先级更高）：
-#   --redis-version  Redis 版本号            (默认 8.10.3)
+#   --redis-version  Redis 版本号            (默认 8.12.2)
 #   --prefix         安装前缀 make install PREFIX= (默认 /usr/local)
 #   --output         产物输出目录            (默认 /opt/dist)
 #   --malloc         内存分配器 auto|jemalloc|libc (默认 auto)
@@ -53,6 +53,13 @@
 # 产物 = 完整核心（KV / 持久化 / 主从 / Cluster / Sentinel / TLS / 脚本），
 # 不含 JSON / Search / TimeSeries / 概率结构 / vector-sets 等 bundled modules。
 #
+# Redis 8.12 起 `make install` 变成 `make deploy` 的别名（scripts/deploy.sh），
+# 默认会把「所有已克隆模块」也编译 + 安装 —— 在 glibc 2.17 环境同样不可行。
+# 因此 >= 8.12 的安装步骤固定传 `redis`（仅核心）并用 `SKIP_BUILD=1` 跳过
+# 重复构建（构建阶段已经产出了 src/redis-server 等）：
+#   make install redis SKIP_BUILD=1 PREFIX=<prefix>
+# 8.10.x（以及更早的 7.x）仍是老行为，`make install PREFIX=<prefix>` 即可。
+#
 # 关于许可证（合规提示）
 # ------------------------------------------
 # Redis 7.2.x 及更早：BSD-3-Clause。
@@ -63,7 +70,7 @@
 # =============================================================
 set -euo pipefail
 
-REDIS_VERSION="${REDIS_VERSION:-8.10.3}"
+REDIS_VERSION="${REDIS_VERSION:-8.12.2}"
 PREFIX="${REDIS_PREFIX:-/usr/local}"
 OUTPUT="${OUTPUT_DIR:-/opt/dist}"
 MALLOC="${REDIS_MALLOC:-auto}"
@@ -259,8 +266,16 @@ else
   make -j"$JOBS" $MAKE_GOALS "${MAKE_FLAGS[@]}"
 fi
 
-echo ">>> make install PREFIX=${PREFIX}"
-make install PREFIX="$PREFIX"
+# Redis >= 8.12 的 `make install` 是 `make deploy` 的别名，默认还会顺带把
+# 已克隆的 bundled modules 一起编译+安装；这里必须显式给 `redis` 只装核心，
+# 并用 SKIP_BUILD=1 跳过重复构建（`make build redis` 已经产出 src/redis-server）。
+if ver_ge "$REDIS_VERSION" "8.12.0"; then
+  echo ">>> make install redis SKIP_BUILD=1 PREFIX=${PREFIX}"
+  make install redis SKIP_BUILD=1 PREFIX="$PREFIX"
+else
+  echo ">>> make install PREFIX=${PREFIX}"
+  make install PREFIX="$PREFIX"
+fi
 
 # ---------- 收集产物 ----------
 OUTDIR="${OUTPUT}/redis-${REDIS_VERSION}-${ARCH}"

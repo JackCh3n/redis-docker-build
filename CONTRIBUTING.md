@@ -19,7 +19,7 @@ Thanks for taking the time to contribute! 🎉
 4. **Test the build locally** if you have Docker:
    ```bash
    ./build.sh image
-   ./build.sh build 8.10.3
+   ./build.sh build 8.12.2
    ```
 5. **Commit** with a clear message and open a **Pull Request**.
 
@@ -29,7 +29,7 @@ This repo keeps **one branch per Redis major line** (their build systems diverge
 
 | Branch | Redis line | Default version | License | Rolling release |
 |---|---|---|---|---|
-| `main` | 8.x | `8.10.3` | RSALv2 / SSPLv1 / AGPLv3 | `latest` |
+| `main` | 8.x | `8.12.2` | RSALv2 / SSPLv1 / AGPLv3 | `latest` |
 | `7.x` | 7.x | `7.2.17` | BSD-3-Clause | `latest-7.x` |
 
 - CI triggers are **branch-local**: each branch's `.cnb.yml` / workflow only listens to its own
@@ -39,7 +39,7 @@ This repo keeps **one branch per Redis major line** (their build systems diverge
 - **Stable** (`vRedis-*` tags): frozen releases for production, identical tag naming on both lines.
 - When bumping the default Redis version on a branch, update **all** of:
   `build.sh`, `.github/workflows/build.yml`, `.cnb.yml`, `README.md`.
-- Default version policy: the **`main` branch deliberately defaults to the latest 8.x** (`8.10.3`);
+- Default version policy: the **`main` branch deliberately defaults to the latest 8.x** (`8.12.2`);
   the **`7.x` branch stays on the last BSD-3-Clause release** (`7.2.17`) because many regulated
   environments cannot accept RSALv2 / SSPLv1 / AGPLv3 terms.
 
@@ -58,6 +58,15 @@ Redis 8.10 rewrote the top-level `Makefile`:
 - The tarball also ships pre-generated `src/commands.def` / `src/fmtargs.h`. Since the generators
   are python3-only while CentOS 7 ships python2, `build-redis.sh` sets `PYTHON=` when `python3`
   is absent, so `make` uses the shipped files instead of trying to regenerate them.
+
+Redis 8.12 added a second trap on top of the above:
+
+- The top-level `install` target is now an alias for `deploy` (`scripts/deploy.sh`), which by
+  default **also builds and installs every cloned module** — same LLVM/Rust requirement.
+- Core also grew a new bundled `deps/croaring` dependency (plain `make`, C11 — builds fine with
+  GCC 10.2).
+- So for `>= 8.12` `build-redis.sh` installs with `make install redis SKIP_BUILD=1 PREFIX=…`
+  (core only, no re-build); `8.10.x` and earlier still use `make install PREFIX=…`.
 
 ## License compliance (must keep)
 

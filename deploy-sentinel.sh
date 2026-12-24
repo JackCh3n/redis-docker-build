@@ -13,13 +13,13 @@
 #
 # 用法：
 #   # 1) 用产物包部署并完整验证（含一次故障切换），端口用默认值
-#   sudo ./deploy-sentinel.sh --pkg redis-8.10.3-x86_64.tar.gz
+#   sudo ./deploy-sentinel.sh --pkg redis-8.12.2-x86_64.tar.gz
 #
 #   # 2) 用已解压的产物目录
-#   sudo ./deploy-sentinel.sh --pkg ./redis-8.10.3-x86_64
+#   sudo ./deploy-sentinel.sh --pkg ./redis-8.12.2-x86_64
 #
 #   # 3) 自定义端口（逗号或空格分隔；第一个是主库，其余是从库）
-#   sudo ./deploy-sentinel.sh --pkg redis-8.10.3-x86_64.tar.gz \
+#   sudo ./deploy-sentinel.sh --pkg redis-8.12.2-x86_64.tar.gz \
 #     --ports 16379,16380,16381 --sentinel-ports 26379,26380,26381
 #
 #   # 4) 只看当前状态（不部署）
